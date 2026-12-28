@@ -1,0 +1,13 @@
+{
+  "name": "harbor-options-predicted",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "bind": "node bind.mjs",
+    "bot": "node bot.mjs",
+    "dry": "DRY_RUN=1 node bot.mjs",
+    "test": "node --test bot.test.mjs"
+  }
+}
