@@ -2,7 +2,7 @@
 // No network, no API key: position parsing and sizing math only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bsPremium, floorToStep, nyseSessionOpen, parsePositions, premiumExposure, qtyText } from './bot.mjs';
+import { bsPremium, countTaggedFills, floorToStep, nyseSessionOpen, parsePositions, premiumExposure, qtyText, reconcileLegs } from './bot.mjs';
 
 test('parsePositions reads the items array and drops flat rows', () => {
   const doc = {
@@ -57,4 +57,27 @@ test('nyseSessionOpen: session, weekend, holiday, pre-open', () => {
   assert.equal(nyseSessionOpen(new Date('2027-01-01T15:00:00Z')), false); // New Year holiday
   assert.equal(nyseSessionOpen(new Date('2026-12-28T14:00:00Z')), false); // 09:00 ET pre-open
   assert.equal(nyseSessionOpen(new Date('2027-01-04T20:45:00Z')), true); // last session, 15:45 ET
+});
+
+test('countTaggedFills counts async server fills with our tag only', () => {
+  const orders = { items: [
+    { client_order_id: 'mf1.0d46708f.1', asset_class: 'option', filled_qty: '0.11', status: 'filled' },
+    { client_order_id: 'mf1.0d46708f.7', asset_class: 'option', filled_qty: '0', status: 'rejected' },
+    { client_order_id: 'other.1', asset_class: 'option', filled_qty: '1', status: 'filled' },
+  ]};
+  assert.equal(countTaggedFills(orders, '0d46708f'), 1);
+});
+
+test('reconcileLegs unlocks rejected slots, keeps held legs', () => {
+  const legs = {
+    'us:SPY:call:0.02': { symbol: 'SPY270219C00775000' },
+    'SPY270219C00775000': { symbol: 'SPY270219C00775000' },
+    'deribit:BTC-USD:call:0.02': { symbol: 'BTC_USDC-29JAN27-49000-C' },
+  };
+  const orders = { items: [
+    { symbol: 'SPY270219C00775000', status: 'rejected', filled_qty: '0' },
+    { symbol: 'BTC_USDC-29JAN27-49000-C', status: 'filled', filled_qty: '0.11' },
+  ]};
+  const out = reconcileLegs(legs, orders, new Set(['BTC_USDC-29JAN27-49000-C']));
+  assert.deepEqual(Object.keys(out), ['deribit:BTC-USD:call:0.02']);
 });

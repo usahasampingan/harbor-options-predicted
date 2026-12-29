@@ -59,7 +59,7 @@ const US_EXPIRY = '2027-02-19'; // preferred US expiry: slower theta bleed
 const US_EXPIRY_FALLBACK = '2027-01-15';
 const DERIBIT_EXPIRY = '2027-01-29';
 
-const MAX_LEGS = 8;
+const MAX_LEGS = 10; // 6 Deribit filled + up to 4 US; premium cap still binds
 const LEG_PREMIUM_FRAC = 0.007; // estimated premium cap per US leg
 const DERIBIT_LEG_FRAC = 0.004; // premium target per Deribit leg
 const BOOK_PREMIUM_FRAC = 0.05; // total premium exposure cap
@@ -155,6 +155,30 @@ export function premiumExposure(positions) {
     if (value != null && Number.isFinite(value)) total += Math.abs(value);
   }
   return total;
+}
+
+// Server is truth for fills and rejections: fills arrive asynchronously
+// (accepted order may fill seconds later), and a rejected order must not
+// lock its basket slot forever (all 6 US legs rejected feed_capacity on
+// 28 Dec while state recorded them as held, fills stuck at 0).
+export function countTaggedFills(orders, commit8) {
+  const items = Array.isArray(orders?.items) ? orders.items : (Array.isArray(orders) ? orders : []);
+  return items.filter((o) => String(o.client_order_id ?? '').startsWith(`mf1.${commit8}.`)
+    && o.asset_class === 'option' && Number(o.filled_qty ?? 0) > 0).length;
+}
+
+export function reconcileLegs(legs, orders, heldSymbols) {
+  const items = Array.isArray(orders?.items) ? orders.items : (Array.isArray(orders) ? orders : []);
+  const dead = new Set(items
+    .filter((o) => ['rejected', 'cancelled', 'canceled', 'expired'].includes(String(o.status))
+      && Number(o.filled_qty ?? 0) === 0)
+    .map((o) => String(o.symbol)));
+  const out = {};
+  for (const [key, leg] of Object.entries(legs ?? {})) {
+    if (leg?.symbol && dead.has(leg.symbol) && !heldSymbols.has(leg.symbol)) continue;
+    out[key] = leg;
+  }
+  return out;
 }
 
 const isDeribitSymbol = (s) => /^(BTC|ETH)_USDC-/.test(s);
@@ -320,10 +344,11 @@ function occSymbol(underlying, expiry, type, strike) {
 // Plan one US leg: pick the strike nearest the moneyness target whose
 // estimated premium (per contract, x100) fits the per-leg cap, walking
 // further out of the money in 1% steps if the first choice is too rich.
-async function planUsLeg(leg, equity, now, inSession) {
+async function planUsCandidates(leg, equity, now, inSession) {
+  const candidates = [];
   const spot = await spotPrice(leg.underlying);
   let lastResort = null;
-  for (const expiry of [US_EXPIRY, US_EXPIRY_FALLBACK]) {
+  for (const expiry of [US_EXPIRY_FALLBACK, US_EXPIRY]) { // nearer expiry first: Feb chain rejected feed_capacity, Jan chain is the liquid one
     const years = (Date.parse(`${expiry}T21:00:00Z`) - now) / (365.25 * 24 * 3600 * 1000);
     for (let walk = 0; walk <= 5; walk++) {
       const moneyness = leg.moneyness + walk * 0.01;
@@ -350,10 +375,12 @@ async function planUsLeg(leg, equity, now, inSession) {
         note: `spot ${spot.toFixed(2)} iv ${(leg.iv * 100).toFixed(0)}% est $${estPerShare.toFixed(2)}/sh`,
       };
       if (inSession && !planned.tradable) { lastResort ??= planned; continue; }
-      return planned;
+      if (!candidates.some((c) => c.symbol === planned.symbol)) candidates.push(planned);
+      if (candidates.length >= 4) return candidates;
     }
   }
-  return lastResort;
+  if (!candidates.length && lastResort) candidates.push(lastResort);
+  return candidates;
 }
 
 // Plan one Deribit leg from the real listed chain + live ticker.
@@ -411,9 +438,9 @@ async function placeOrder(state, { symbol, side, qty, qtyStep, effect }) {
   const order = accepted?.order ?? {};
   const filled = Number(order.filled_qty ?? 0);
   if (filled > 0) state.fills += 1;
-  saveState(state); // persist counter + fills after every accepted order
-  log(`${side} ${body.qty} ${symbol} (${effect}) tag=${clientOrderId} status=${order.status} filled=${order.filled_qty}`);
-  return { order, clientOrderId };
+  saveState(state); // persist counter after every order, rejected included
+  log(`${side} ${body.qty} ${symbol} (${effect}) tag=${clientOrderId} status=${order.status} filled=${order.filled_qty}${order.reason ? ` reason=${order.reason}` : ''}`);
+  return { order, clientOrderId, rejected: order.status === 'rejected' || order.status === 'cancelled' };
 }
 
 // ---------- main pass ----------
@@ -427,6 +454,16 @@ async function main() {
   const longs = positions.filter((p) => p.assetClass === 'option' && p.qty > 0);
   const exposure = premiumExposure(positions);
   const inSession = nyseSessionOpen(new Date(now));
+  try {
+    const ordersDoc = await api('/v1/orders?limit=100');
+    const serverFills = countTaggedFills(ordersDoc, COMMIT8);
+    if (serverFills > state.fills) { log(`fills synced from server: ${state.fills} -> ${serverFills}`); state.fills = serverFills; }
+    const held = new Set(longs.map((p) => p.symbol));
+    const before = Object.keys(state.legs).length;
+    state.legs = reconcileLegs(state.legs, ordersDoc, held);
+    if (Object.keys(state.legs).length !== before) log(`rejected legs unlocked: ${before} -> ${Object.keys(state.legs).length} state entries`);
+    if (!DRY) saveState(state);
+  } catch (err) { log(`order sync failed (continuing): ${err.message}`); }
   log(`equity=${equity.toFixed(2)} positions=${positions.length} longLegs=${longs.length} premiumExposure=${exposure.toFixed(2)} (${(100 * exposure / equity).toFixed(2)}%) nyseOpen=${inSession} fillsSoFar=${state.fills} dry=${DRY} closeOnly=${CLOSE_ONLY}`);
 
   // 1) Exits first: TP / SL / flatten clock / MODE=close. Sells only ever
@@ -487,7 +524,7 @@ async function main() {
   // are considered only on a later pass (something already filled or is
   // held), when a TP/SL exit has freed a slot and the fill count still
   // needs help clearing the >=10 option-fill gate.
-  const wantReserve = (state.fills > 0 || openLegs > 0) && state.fills + openLegs < 12;
+  const wantReserve = state.fills < 10;
   const plan = [
     ...US_LEGS.map((l) => ({ venue: 'us', ...l })),
     ...DERIBIT_LEGS.map((l) => ({ venue: 'deribit', ...l })),
@@ -507,44 +544,45 @@ async function main() {
     // One leg per (venue, underlying, type) slot in the basket.
     const slotKey = `${leg.venue}:${leg.underlying}:${leg.type}:${leg.moneyness}`;
     if (state.legs[slotKey]) continue;
-    let planned;
+    let candidates;
     try {
-      planned = leg.venue === 'us' ? await planUsLeg(leg, equity, now, inSession) : await planDeribitLeg(leg, equity);
+      candidates = leg.venue === 'us' ? await planUsCandidates(leg, equity, now, inSession)
+        : [await planDeribitLeg(leg, equity)].filter(Boolean);
     } catch (err) {
       log(`plan failed ${slotKey}: ${err.message}`);
       continue;
     }
-    if (!planned) {
+    if (!candidates.length) {
       log(`no viable contract for ${slotKey}`);
       continue;
     }
-    if (alreadyLegged.has(planned.symbol)) {
-      log(`already hold ${planned.symbol}; skip`);
-      continue;
-    }
-    if (plannedPremium + planned.estPremium > equity * BOOK_PREMIUM_FRAC) {
-      log(`book premium cap: skip ${planned.symbol} est $${planned.estPremium.toFixed(0)}`);
-      continue;
-    }
-    log(`plan ${planned.venue} buy ${qtyText(planned.qty, planned.qtyStep)} ${planned.symbol} expiry=${planned.expiry} strike=${planned.strike} estPremium=$${planned.estPremium.toFixed(0)} (${(100 * planned.estPremium / equity).toFixed(2)}% eq) tradable=${planned.tradable} ${planned.note}`);
-    if (leg.venue === 'us' && !inSession) {
-      log('  (NYSE closed: would place next session)');
-      plannedPremium += planned.estPremium;
-      slots -= 1;
-      continue;
-    }
-    try {
-      const res = await placeOrder(state, {
-        symbol: planned.symbol, side: 'buy', qty: planned.qty, qtyStep: planned.qtyStep, effect: 'open',
-      });
-      state.legs[slotKey] = { symbol: planned.symbol, unitPremium: planned.estUnitPremium, qty: planned.qty, at: new Date(now).toISOString() };
-      state.legs[planned.symbol] = state.legs[slotKey];
-      if (!DRY) saveState(state);
-      plannedPremium += planned.estPremium;
-      slots -= 1;
-      void res;
-    } catch (err) {
-      log(`entry refused ${planned.symbol}: ${err.message}`);
+    for (const planned of candidates) {
+      if (alreadyLegged.has(planned.symbol)) { log(`already hold ${planned.symbol}; skip`); continue; }
+      if (plannedPremium + planned.estPremium > equity * BOOK_PREMIUM_FRAC) {
+        log(`book premium cap: skip ${planned.symbol} est $${planned.estPremium.toFixed(0)}`);
+        continue;
+      }
+      log(`plan ${planned.venue} buy ${qtyText(planned.qty, planned.qtyStep)} ${planned.symbol} expiry=${planned.expiry} strike=${planned.strike} estPremium=$${planned.estPremium.toFixed(0)} (${(100 * planned.estPremium / equity).toFixed(2)}% eq) tradable=${planned.tradable} ${planned.note}`);
+      if (leg.venue === 'us' && !inSession) {
+        log('  (NYSE closed: would place next session)');
+        plannedPremium += planned.estPremium;
+        slots -= 1;
+        break;
+      }
+      try {
+        const res = await placeOrder(state, {
+          symbol: planned.symbol, side: 'buy', qty: planned.qty, qtyStep: planned.qtyStep, effect: 'open',
+        });
+        if (res.rejected) { log(`rejected ${planned.symbol}; trying next candidate`); continue; }
+        state.legs[slotKey] = { symbol: planned.symbol, unitPremium: planned.estUnitPremium, qty: planned.qty, at: new Date(now).toISOString() };
+        state.legs[planned.symbol] = state.legs[slotKey];
+        if (!DRY) saveState(state);
+        plannedPremium += planned.estPremium;
+        slots -= 1;
+        break;
+      } catch (err) {
+        log(`entry refused ${planned.symbol}: ${err.message}`);
+      }
     }
   }
   log(`pass done. plannedPremium=$${plannedPremium.toFixed(0)} (${(100 * plannedPremium / equity).toFixed(2)}% eq) fills=${state.fills}`);
